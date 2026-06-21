@@ -167,16 +167,25 @@ All server settings are managed through the `.env` file.
 
 | Variable              | Default                                       | Description                                                                                             |
 | --------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `HOST`                | `0.0.0.0`                                     | The host address for the server.                                                                        |
+| `HOST`                | `127.0.0.1`                                   | The host address for the server. Use `127.0.0.1` for localhost-only; `0.0.0.0` for network access.      |
 | `PORT`                | `8888`                                        | The port for the server.                                                                                |
 | `MODEL_NAME`          | `mlx-community/GLM-4.5-Air-3bit`              | The MLX model to load from Hugging Face. Find more at the [MLX Community](https://huggingface.co/mlx-community). |
 | `API_MODEL_NAME`      | `claude-4-sonnet-20250514`                    | The model name that the API will report. Set this to a known Claude model to ensure client compatibility. |
 | `TRUST_REMOTE_CODE`   | `false`                                       | Set to `true` if the model tokenizer requires trusting remote code.                                     |
 | `EOS_TOKEN`           | `None`                                        | The End-of-Sequence token, required for some models like Qwen.               |
 | `DEFAULT_MAX_TOKENS`  | `4096`                                        | The default maximum number of tokens to generate in a response.                                         |
+| `MAX_MAX_TOKENS`      | `32768`                                       | Hard upper bound on `max_tokens` per request (prevents resource exhaustion).                            |
 | `DEFAULT_TEMPERATURE` | `1.0`                                         | The default temperature for generation (creativity).                                                    |
 | `DEFAULT_TOP_P`       | `1.0`                                         | The default top-p for generation.                                                                       |
 | `VERBOSE`             | `false`                                       | Set to `true` to enable verbose logging from the MLX generate function.                                 |
+| `API_KEY`             | `None`                                        | Optional API key for authentication. Strongly recommended if `HOST=0.0.0.0`.                            |
+| `MAX_MESSAGES`        | `256`                                         | Maximum number of messages allowed per request.                                                         |
+| `MAX_MESSAGE_LENGTH`  | `1000000`                                     | Maximum character length per individual message.                                                        |
+| `DISABLE_DOCS`        | `true`                                        | Disable Swagger/OpenAPI docs endpoints. Set to `false` for development.                                 |
+
+## Security
+
+By default, the server binds to `127.0.0.1` (localhost only). If you expose it on the network (`HOST=0.0.0.0`), set an `API_KEY` to require Bearer token authentication on all inference endpoints. Clients must include `Authorization: Bearer <your-key>` in their requests.
 
 ## License
 
