@@ -1,9 +1,10 @@
 import json
+import secrets
 from typing import List, Dict, Any, Optional, Union, Literal
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from transformers import PreTrainedTokenizerFast
@@ -176,7 +177,40 @@ async def lifespan(app: FastAPI):
     print("Shutting down...")
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url=None if config.DISABLE_DOCS else "/docs",
+    redoc_url=None if config.DISABLE_DOCS else "/redoc",
+    openapi_url=None if config.DISABLE_DOCS else "/openapi.json",
+)
+
+
+async def verify_api_key(request: Request):
+    """Verify API key if one is configured."""
+    if config.API_KEY is None:
+        return
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    provided_key = auth_header[len("Bearer "):]
+    if not secrets.compare_digest(provided_key, config.API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+def validate_request_size(messages: List["Message"]):
+    """Validate request does not exceed configured size limits."""
+    if len(messages) > config.MAX_MESSAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many messages: {len(messages)} exceeds limit of {config.MAX_MESSAGES}",
+        )
+    for msg in messages:
+        content = msg.content
+        if isinstance(content, str) and len(content) > config.MAX_MESSAGE_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Message content exceeds maximum length of {config.MAX_MESSAGE_LENGTH}",
+            )
 
 
 def extract_text_from_content(
@@ -301,12 +335,18 @@ def count_tokens(text: str) -> int:
         return max(1, len(str(text)) // 4)  # Fallback estimation
 
 
-@app.post("/v1/messages")
+@app.post("/v1/messages", dependencies=[Depends(verify_api_key)])
 async def create_message(request: MessagesRequest):
     if model is None or tokenizer is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
     try:
+        validate_request_size(request.messages)
+
+        # Clamp max_tokens to configured upper bound
+        max_tokens = min(request.max_tokens, config.MAX_MAX_TOKENS)
+        request.max_tokens = max_tokens
+
         # Format messages for Llama
         prompt = format_messages_for_llama(request.messages, request.system)
 
@@ -321,16 +361,20 @@ async def create_message(request: MessagesRequest):
         else:
             return await generate_response(request, prompt, input_tokens)
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@app.post("/v1/messages/count_tokens")
+@app.post("/v1/messages/count_tokens", dependencies=[Depends(verify_api_key)])
 async def count_tokens_endpoint(request: TokenCountRequest):
     if tokenizer is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
     try:
+        validate_request_size(request.messages)
+
         # Format messages for token counting
         prompt = format_messages_for_llama(request.messages, request.system)
 
@@ -339,8 +383,10 @@ async def count_tokens_endpoint(request: TokenCountRequest):
 
         return {"input_tokens": token_count}
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 async def generate_response(request: MessagesRequest, prompt: str, input_tokens: int):
