@@ -1,16 +1,22 @@
 import json
-from typing import List, Dict, Any, Optional, Union, Literal
+import logging
+import sys
+import traceback
 from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
+from mlx_lm import generate, load, stream_generate
+from mlx_lm.tokenizer_utils import TokenizerWrapper
+from mlx_lm.utils import _download, load_model
 from pydantic import BaseModel
 from transformers import PreTrainedTokenizerFast
-from mlx_lm import load, generate, stream_generate
-from mlx_lm.utils import load_model, _download
-from mlx_lm.tokenizer_utils import TokenizerWrapper
+
 from config import config
+
+logger = logging.getLogger(__name__)
 
 # Global variables for model and tokenizer
 model = None
@@ -132,48 +138,51 @@ def _load_model_with_fallback(model_name: str, tokenizer_config: dict):
     except ValueError as e:
         if "TokenizersBackend" not in str(e):
             raise
-        print(
-            "Warning: Failed to load tokenizer via AutoTokenizer (TokenizersBackend not "
-            "found). This typically means the model was saved with Transformers v5 but an "
-            "older version is installed. Upgrading to 'transformers>=5.0.0' is recommended. "
-            "Attempting fallback using PreTrainedTokenizerFast..."
+        logger.warning(
+            "Failed to load tokenizer via AutoTokenizer (TokenizersBackend not "
+            "found). This typically means the model was saved with Transformers v5 "
+            "but an older version is installed. Upgrading to 'transformers>=5.0.0' "
+            "is recommended. Attempting fallback using PreTrainedTokenizerFast..."
         )
 
-    # Use cached model files (downloaded by the failed load() call above, or already
-    # present from a previous run).
     model_path = _download(model_name)
     mlx_model, mlx_config = load_model(model_path)
 
-    # PreTrainedTokenizerFast.from_pretrained does not do the tokenizer-class
-    # name lookup that AutoTokenizer performs, so it avoids the TokenizersBackend
-    # error while still reading tokenizer.json correctly.
     hf_tokenizer = PreTrainedTokenizerFast.from_pretrained(
         str(model_path), **tokenizer_config
     )
     eos_token_id = mlx_config.get("eos_token_id")
-    tokenizer = TokenizerWrapper(hf_tokenizer, eos_token_ids=eos_token_id)
+    loaded_tokenizer = TokenizerWrapper(hf_tokenizer, eos_token_ids=eos_token_id)
 
-    return mlx_model, tokenizer
+    return mlx_model, loaded_tokenizer
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Load model on startup
     global model, tokenizer
-    print(f"Loading MLX model: {config.MODEL_NAME}")
+    logger.info("Loading MLX model: %s", config.MODEL_NAME)
 
-    # Prepare tokenizer config
     tokenizer_config = {}
     if config.TRUST_REMOTE_CODE:
         tokenizer_config["trust_remote_code"] = True
     if config.EOS_TOKEN:
         tokenizer_config["eos_token"] = config.EOS_TOKEN
 
-    model, tokenizer = _load_model_with_fallback(config.MODEL_NAME, tokenizer_config)
-    print("Model loaded successfully!")
+    try:
+        model, tokenizer = _load_model_with_fallback(
+            config.MODEL_NAME, tokenizer_config
+        )
+    except Exception:
+        logger.critical(
+            "Failed to load model %r — the server cannot start.\n%s",
+            config.MODEL_NAME,
+            traceback.format_exc(),
+        )
+        sys.exit(1)
+
+    logger.info("Model loaded successfully!")
     yield
-    # Cleanup on shutdown
-    print("Shutting down...")
+    logger.info("Shutting down...")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -239,12 +248,17 @@ def format_messages_for_llama(
             result = tokenizer.apply_chat_template(
                 formatted_messages, add_generation_prompt=True, tokenize=False
             )
-            # Ensure we return a string, not tokens
             if isinstance(result, str):
                 return result
+            logger.warning(
+                "Chat template returned non-string type %s; using fallback formatting",
+                type(result).__name__,
+            )
         except Exception:
-            # Fall through to manual formatting if template fails
-            pass
+            logger.warning(
+                "Chat template application failed; using fallback formatting",
+                exc_info=True,
+            )
 
     # Fallback formatting (used if no template or template fails)
     prompt = ""
@@ -260,45 +274,42 @@ def format_messages_for_llama(
 
 
 def count_tokens(text: str) -> int:
-    """Count tokens in text"""
+    """Count tokens in text using the loaded tokenizer.
+
+    Tries multiple tokenizer interfaces in order and falls back to a
+    character-based estimate (~4 chars per token) if none succeed.
+    """
+    if not (isinstance(text, str) and text.strip()):
+        return max(1, len(str(text)) // 4)
+
+    # Strategy 1: tokenizer __call__ with return_tensors=False
     try:
-        # MLX tokenizers often expect the text to be handled through their specific methods
-        # First try the standard approach with proper string handling
-        if isinstance(text, str) and text.strip():
-            # For MLX, we may need to use a different approach
-            # Try to get tokens using the tokenizer's __call__ method or encode
-            try:
-                # Some MLX tokenizers work better with this approach
-                result = tokenizer(text, return_tensors=False, add_special_tokens=False)
-                if isinstance(result, dict) and "input_ids" in result:
-                    return len(result["input_ids"])
-                elif hasattr(result, "__len__"):
-                    return len(result)
-            except (AttributeError, TypeError, ValueError):
-                pass
+        result = tokenizer(text, return_tensors=False, add_special_tokens=False)
+        if isinstance(result, dict) and "input_ids" in result:
+            return len(result["input_ids"])
+        if hasattr(result, "__len__"):
+            return len(result)
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("count_tokens: __call__ strategy failed: %s", exc)
 
-            # Try direct encode without parameters
-            try:
-                encoded = tokenizer.encode(text)
-                return (
-                    len(encoded) if hasattr(encoded, "__len__") else len(list(encoded))
-                )
-            except (AttributeError, TypeError, ValueError):
-                pass
+    # Strategy 2: tokenizer.encode(text)
+    try:
+        encoded = tokenizer.encode(text)
+        return len(encoded) if hasattr(encoded, "__len__") else len(list(encoded))
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("count_tokens: encode() strategy failed: %s", exc)
 
-            # Try with explicit string conversion and basic parameters
-            try:
-                tokens = tokenizer.encode(str(text), add_special_tokens=False)
-                return len(tokens)
-            except (AttributeError, TypeError, ValueError):
-                pass
+    # Strategy 3: tokenizer.encode with add_special_tokens=False
+    try:
+        tokens = tokenizer.encode(str(text), add_special_tokens=False)
+        return len(tokens)
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("count_tokens: encode(add_special_tokens=False) failed: %s", exc)
 
-        # Final fallback: character-based estimation
-        return max(1, len(str(text)) // 4)  # At least 1 token, ~4 chars per token
-
-    except Exception as e:
-        print(f"Token counting failed with error: {e}")
-        return max(1, len(str(text)) // 4)  # Fallback estimation
+    logger.warning(
+        "All tokenizer strategies failed; falling back to character-based estimate"
+    )
+    return max(1, len(text) // 4)
 
 
 @app.post("/v1/messages")
@@ -401,32 +412,38 @@ async def stream_generate_response(
     yield f"event: content_block_start\ndata: {json.dumps(content_start)}\n\n"
 
     # Stream generation
-    for i, response in enumerate(
-        stream_generate(
+    try:
+        for response in stream_generate(
             model,
             tokenizer,
             prompt=prompt,
             max_tokens=request.max_tokens,
-        )
-    ):
-        full_text += response.text
+        ):
+            full_text += response.text
 
-        # Send content block delta
-        content_delta = {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": response.text},
+            content_delta = {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": response.text},
+            }
+            yield f"event: content_block_delta\ndata: {json.dumps(content_delta)}\n\n"
+    except Exception:
+        logger.error("Error during stream generation", exc_info=True)
+        error_event = {
+            "type": "error",
+            "error": {
+                "type": "server_error",
+                "message": "An error occurred during text generation.",
+            },
         }
-        yield f"event: content_block_delta\ndata: {json.dumps(content_delta)}\n\n"
+        yield f"event: error\ndata: {json.dumps(error_event)}\n\n"
+        return
 
-    # Count output tokens
     output_tokens = count_tokens(full_text)
 
-    # Send content block stop
     content_stop = {"type": "content_block_stop", "index": 0}
     yield f"event: content_block_stop\ndata: {json.dumps(content_stop)}\n\n"
 
-    # Send message delta with usage
     message_delta = {
         "type": "message_delta",
         "delta": {"stop_reason": "end_turn", "stop_sequence": None},
@@ -434,7 +451,6 @@ async def stream_generate_response(
     }
     yield f"event: message_delta\ndata: {json.dumps(message_delta)}\n\n"
 
-    # Send message stop
     message_stop = {"type": "message_stop"}
     yield f"event: message_stop\ndata: {json.dumps(message_stop)}\n\n"
 
@@ -454,5 +470,9 @@ async def root():
 
 
 if __name__ == "__main__":
-    print(f"Starting Claude Code MLX Proxy on {config.HOST}:{config.PORT}")
+    logging.basicConfig(
+        level=logging.DEBUG if config.VERBOSE else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    logger.info("Starting Claude Code MLX Proxy on %s:%d", config.HOST, config.PORT)
     uvicorn.run(app, host=config.HOST, port=config.PORT)
